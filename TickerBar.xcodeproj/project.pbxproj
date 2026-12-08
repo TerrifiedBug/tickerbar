@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A3B3C59A2C1D482391EA0103 /* TiingoClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B3C59A2C1D482391EA0101 /* TiingoClient.swift */; };
+		A3B3C59A2C1D482391EA0104 /* TiingoClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B3C59A2C1D482391EA0101 /* TiingoClient.swift */; };
+		A3B3C59A2C1D482391EA0105 /* TiingoClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B3C59A2C1D482391EA0102 /* TiingoClientTests.swift */; };
 		D0D0D0D0D0D0D0D0D0D00010 /* TickerBarWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0D0D0D0D0D0D0D0D0D00001 /* TickerBarWidget.swift */; };
 		D0D0D0D0D0D0D0D0D0D00011 /* StockItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15068B565FB4936419815470 /* StockItem.swift */; };
 		D0D0D0D0D0D0D0D0D0D00012 /* StockService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DF1F4E796FC32743DAF80A0 /* StockService.swift */; };
@@ -36,6 +39,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		A3B3C59A2C1D482391EA0101 /* TiingoClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TiingoClient.swift; sourceTree = "<group>"; };
+		A3B3C59A2C1D482391EA0102 /* TiingoClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TiingoClientTests.swift; sourceTree = "<group>"; };
 		D0D0D0D0D0D0D0D0D0D00001 /* TickerBarWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TickerBarWidget.swift; sourceTree = "<group>"; };
 		D0D0D0D0D0D0D0D0D0D00002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		D0D0D0D0D0D0D0D0D0D00003 /* TickerBarWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = TickerBarWidget.entitlements; sourceTree = "<group>"; };
@@ -73,6 +78,7 @@
 			children = (
 				56838F3D7FDDA632BAD5C8F5 /* StockItemTests.swift */,
 				EC8F977CC4CABE1815EC5F0F /* StockServiceTests.swift */,
+				A3B3C59A2C1D482391EA0102 /* TiingoClientTests.swift */,
 			);
 			path = TickerBarTests;
 			sourceTree = "<group>";
@@ -94,6 +100,7 @@
 			isa = PBXGroup;
 			children = (
 				6DF1F4E796FC32743DAF80A0 /* StockService.swift */,
+				A3B3C59A2C1D482391EA0101 /* TiingoClient.swift */,
 				E5F60718192A1B2C3D4E5F67 /* UpdateChecker.swift */,
 			);
 			path = Services;
@@ -275,6 +282,7 @@
 				D0D0D0D0D0D0D0D0D0D00010 /* TickerBarWidget.swift in Sources */,
 				D0D0D0D0D0D0D0D0D0D00011 /* StockItem.swift in Sources */,
 				D0D0D0D0D0D0D0D0D0D00012 /* StockService.swift in Sources */,
+				A3B3C59A2C1D482391EA0104 /* TiingoClient.swift in Sources */,
 				D0D0D0D0D0D0D0D0D0D00013 /* PriceAlert.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -285,6 +293,7 @@
 			files = (
 				7690D8CE817D7BC49DDF740C /* StockItemTests.swift in Sources */,
 				1206ACA3A55E1A4E1896BB35 /* StockServiceTests.swift in Sources */,
+				A3B3C59A2C1D482391EA0105 /* TiingoClientTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -295,6 +304,7 @@
 				E9981276E1CF2B28C8109B2F /* SettingsView.swift in Sources */,
 				F856D70E249A413F0A4DE9CA /* StockItem.swift in Sources */,
 				631F6E7C8AED98BF8B5E620D /* StockService.swift in Sources */,
+				A3B3C59A2C1D482391EA0103 /* TiingoClient.swift in Sources */,
 				7404D19C7993CD33FB08B58D /* TickerBarApp.swift in Sources */,
 				8A834BC05313ED7089884EAA /* WatchlistView.swift in Sources */,
 				A1B2C3D4E5F60718192A3B4C /* MenuBarLabel.swift in Sources */,

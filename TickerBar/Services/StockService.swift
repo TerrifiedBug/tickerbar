@@ -13,9 +13,25 @@ final class StockService {
     var errorMessage: String?
     var isLoading: Bool = false
 
+    enum StreamConnectionState: Equatable, Sendable {
+        case disconnected, connecting, connected
+    }
+
+    var streamState: StreamConnectionState = .disconnected {
+        didSet {
+            if streamState != oldValue { rescheduleRefreshIfRunning() }
+        }
+    }
+    private(set) var streamErrorMessage: String?
+
     // MARK: - Settings (backed by UserDefaults)
     var watchlist: [String] {
-        didSet { defaults.set(watchlist, forKey: "watchlist") }
+        didSet {
+            defaults.set(watchlist, forKey: "watchlist")
+            if marketDataSource == .tiingo, Set(watchlist) != Set(oldValue) {
+                syncTiingoStream()
+            }
+        }
     }
     var displayNames: [String: String] {
         didSet { defaults.set(displayNames, forKey: "displayNames") }
@@ -35,6 +51,35 @@ final class StockService {
     var extendedHoursEnabled: Bool {
         didSet { defaults.set(extendedHoursEnabled, forKey: "extendedHoursEnabled") }
     }
+    var marketDataSource: MarketDataSource {
+        didSet {
+            defaults.set(marketDataSource.rawValue, forKey: "marketDataSource")
+            guard marketDataSource != oldValue else { return }
+            stocks = []
+            currentDisplayIndex = 0
+            exchangeRates = [:]
+            lastUpdated = nil
+            providerSettingsDidChange()
+        }
+    }
+    var tiingoAPIKey: String {
+        didSet {
+            defaults.set(tiingoAPIKey, forKey: "tiingoAPIKey")
+            if marketDataSource == .tiingo, trimmedTiingoKey != oldValue.trimmingCharacters(in: .whitespacesAndNewlines) {
+                providerSettingsDidChange(debounce: true)
+            }
+        }
+    }
+    var tiingoStreamingEnabled: Bool {
+        didSet {
+            defaults.set(tiingoStreamingEnabled, forKey: "tiingoStreamingEnabled")
+            if marketDataSource == .tiingo, tiingoStreamingEnabled != oldValue {
+                providerSettingsDidChange()
+            }
+        }
+    }
+    var effectiveExtendedHoursEnabled: Bool { marketDataSource == .tiingo || extendedHoursEnabled }
+
     var showPercentChange: Bool {
         didSet { defaults.set(showPercentChange, forKey: "showPercentChange") }
     }
@@ -42,7 +87,13 @@ final class StockService {
         didSet { defaults.set(compactMenuBar, forKey: "compactMenuBar") }
     }
     var baseCurrency: String {
-        didSet { defaults.set(baseCurrency, forKey: "baseCurrency") }
+        didSet {
+            defaults.set(baseCurrency, forKey: "baseCurrency")
+            if marketDataSource == .tiingo, baseCurrency != oldValue {
+                exchangeRates = [:]
+                tiingoFXBase = nil
+            }
+        }
     }
     var menuBarFontSize: Double {
         didSet { defaults.set(menuBarFontSize, forKey: "menuBarFontSize") }
@@ -111,6 +162,12 @@ final class StockService {
     private var wakeObserver: NSObjectProtocol?
     private var inFlightFetch: Task<Bool, Never>?
     private var consecutiveFailures = 0
+    private var fetchGeneration = 0
+    private var providerRefreshTask: Task<Void, Never>?
+    private var sessionTimer: Timer?
+    private var tiingoMarketState = TiingoClient.usMarketState()
+    private var ticksDuringSnapshot: [String: TiingoClient.StreamTick] = [:]
+    private var tiingoFXBase: String?
 
     /// Cadence used when no watchlist session is live. Long enough to cost
     /// nothing (96 fetches a day) but short enough that the next session — or a
@@ -126,6 +183,9 @@ final class StockService {
 
     // MARK: - Networking (all Yahoo HTTP/auth/parse lives in YahooFinanceClient)
     private let api = YahooFinanceClient()
+    private let tiingo: TiingoClient
+
+    private var trimmedTiingoKey: String { tiingoAPIKey.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     // MARK: - Constants
     nonisolated static let defaultWatchlist = ["AAPL", "GOOGL", "MSFT", "AMZN", "TSLA"]
@@ -133,8 +193,12 @@ final class StockService {
     // MARK: - Persistence
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, tiingo: TiingoClient = TiingoClient()) {
         self.defaults = defaults
+        self.tiingo = tiingo
+        self.marketDataSource = defaults.string(forKey: "marketDataSource").flatMap(MarketDataSource.init(rawValue:)) ?? .yahoo
+        self.tiingoAPIKey = defaults.string(forKey: "tiingoAPIKey") ?? ""
+        self.tiingoStreamingEnabled = defaults.object(forKey: "tiingoStreamingEnabled") as? Bool ?? true
         if let saved = defaults.stringArray(forKey: "watchlist"), !saved.isEmpty {
             self.watchlist = saved
         } else {
@@ -283,19 +347,34 @@ final class StockService {
     }
 
     private func isDisplayActive(_ stock: StockItem) -> Bool {
-        Self.isOpen(stock) || (extendedHoursEnabled && stock.hasExtendedTradingSession)
+        Self.isOpen(stock) || (effectiveExtendedHoursEnabled && stock.hasExtendedTradingSession)
     }
 
     /// Regular-session status for the "Markets Closed" banner.
     var anyRegularMarketOpen: Bool {
-        if stocks.isEmpty { return Self.isMarketOpen() }
+        if stocks.isEmpty {
+            return marketDataSource == .tiingo ? tiingoMarketState == "REGULAR" : Self.isMarketOpen()
+        }
         return stocks.contains { Self.isOpen($0) }
     }
 
     /// Returns true if any stock has a session eligible for live display.
     var anyMarketActive: Bool {
-        if stocks.isEmpty { return Self.isMarketOpen() }
+        if stocks.isEmpty {
+            return marketDataSource == .tiingo ? tiingoMarketState != "CLOSED" : Self.isMarketOpen()
+        }
         return stocks.contains(where: isDisplayActive)
+    }
+
+    var extendedSessionTitle: String? {
+        guard anyMarketActive, !anyRegularMarketOpen else { return nil }
+        let state = stocks.first(where: \.hasExtendedTradingSession)?.marketState
+            ?? (marketDataSource == .tiingo ? tiingoMarketState : nil)
+        switch state {
+        case "PRE": return "Pre-Market"
+        case "POST": return "After-Hours"
+        default: return nil
+        }
     }
 
     /// Fetches every watchlist quote, then re-arms the refresh timer for the
@@ -305,10 +384,16 @@ final class StockService {
     @discardableResult
     func fetchAllQuotes() async -> Bool {
         if let inFlightFetch { return await inFlightFetch.value }
-        let fetch = Task { @MainActor in await performFetch() }
+        let generation = fetchGeneration
+        let fetch = Task { @MainActor in
+            guard !Task.isCancelled else { return false }
+            return await performFetch()
+        }
         inFlightFetch = fetch
         let succeeded = await fetch.value
+        guard generation == fetchGeneration else { return false }
         inFlightFetch = nil
+        isLoading = false
 
         if succeeded {
             consecutiveFailures = 0
@@ -327,23 +412,31 @@ final class StockService {
             await fetchAllQuotes()
             return
         }
-        if Date().timeIntervalSince(lastUpdated) >= refreshInterval {
+        let interval = marketDataSource == .tiingo ? refreshCadence : refreshInterval
+        if Date().timeIntervalSince(lastUpdated) >= interval {
             await fetchAllQuotes()
         }
     }
 
     private func performFetch() async -> Bool {
         isLoading = true
+        switch marketDataSource {
+        case .yahoo: return await performYahooFetch()
+        case .tiingo: return await performTiingoFetch()
+        }
+    }
 
+    private func performYahooFetch() async -> Bool {
         // Ensure we have a valid crumb before fetching
         do {
             try await api.ensureAuth()
         } catch {
+            guard !Task.isCancelled else { return false }
             errorMessage = "Authentication failed"
-            isLoading = false
             return false
         }
 
+        guard !Task.isCancelled else { return false }
         let symbols = watchlist
         let enriched: [StockItem]
 
@@ -361,6 +454,7 @@ final class StockService {
            batch.count == symbols.count {
             enriched = batch
         } else {
+            guard !Task.isCancelled else { return false }
             // First attempt with the current crumb.
             var result = await api.fetchQuotes(
                 symbols: symbols,
@@ -368,6 +462,7 @@ final class StockService {
                 includePrePost: extendedHoursEnabled
             )
 
+            guard !Task.isCancelled else { return false }
             // If every symbol failed with an auth error, the crumb/cookie has likely
             // expired. Re-authenticate and retry once — the same recovery a manual
             // refresh used to perform, now done automatically.
@@ -385,13 +480,13 @@ final class StockService {
                 }
             }
 
+            guard !Task.isCancelled else { return false }
             // Genuine total failure (after the retry). Keep the last good data so the
             // menu bar doesn't blank out, surface a soft message, and invalidate auth
             // so the next cycle re-authenticates. Deliberately leave lastUpdated alone.
             if result.items.isEmpty && !symbols.isEmpty {
                 errorMessage = "Couldn't refresh — showing last update"
                 api.invalidateAuth()
-                isLoading = false
                 return false
             }
 
@@ -419,6 +514,7 @@ final class StockService {
             enriched = perSymbol
         }
 
+        guard !Task.isCancelled else { return false }
         // Fetch exchange rates for portfolio currency conversion
         if let crumbValue = api.currentCrumb, !holdings.isEmpty {
             let currencies = Set(enriched.compactMap { stock -> String? in
@@ -429,6 +525,7 @@ final class StockService {
             if !neededRates.isEmpty {
                 let rateSymbols = neededRates.map { "\($0)\(baseCurrency)=X" }
                 let rates = await api.fetchExchangeRates(symbols: Array(rateSymbols), crumb: crumbValue)
+                guard !Task.isCancelled else { return false }
                 for (pair, rate) in rates {
                     // Extract source currency from "GBPUSD=X" -> "GBP"
                     let source = String(pair.prefix(3))
@@ -441,6 +538,10 @@ final class StockService {
             }
         }
 
+        return commitSnapshot(enriched)
+    }
+
+    private func commitSnapshot(_ enriched: [StockItem]) -> Bool {
         // Merge fresh quotes with the previous snapshot so a single symbol that
         // transiently failed keeps its last-good values instead of disappearing.
         // Order follows the watchlist.
@@ -450,9 +551,171 @@ final class StockService {
 
         errorMessage = nil
         lastUpdated = Date()
-        isLoading = false
         checkPriceAlerts()
         return true
+    }
+
+    private func performTiingoFetch() async -> Bool {
+        let symbols = watchlist
+        let key = trimmedTiingoKey
+        ticksDuringSnapshot.removeAll()
+        do {
+            let fresh = try await tiingo.fetchSnapshots(symbols: symbols, apiKey: key)
+            guard !Task.isCancelled else { return false }
+            guard symbols.isEmpty || !fresh.isEmpty else {
+                errorMessage = "Tiingo returned no quotes for the watchlist."
+                return false
+            }
+
+            let base = baseCurrency
+            let currencies = Set(fresh.compactMap { stock -> String? in
+                guard holdings[stock.symbol] != nil else { return nil }
+                return CurrencyUnit.majorUnitCode(stock.currency)
+            }).subtracting([base])
+            let pairs = currencies.sorted().map { "\($0)\(base)" }
+            let rates = try? await tiingo.fetchFXRates(pairs: pairs, apiKey: key)
+            guard !Task.isCancelled else { return false }
+            if base == baseCurrency {
+                if tiingoFXBase != base { exchangeRates = [:] }
+                exchangeRates[base] = 1
+                if let rates { exchangeRates.merge(rates) { _, new in new } }
+                tiingoFXBase = base
+            }
+
+            updateTiingoSession()
+            let session = tiingoMarketState
+            let current = Dictionary(stocks.map { ($0.symbol, $0) }, uniquingKeysWith: { first, _ in first })
+            let enriched = fresh.map { item in
+                var item = item
+                TiingoClient.applySession(session, to: &item)
+                if item.intradayPrices.isEmpty {
+                    item.intradayPrices = current[item.symbol]?.intradayPrices ?? []
+                }
+                if let tick = ticksDuringSnapshot[item.symbol] {
+                    item = quote(item, applying: tick, session: session)
+                }
+                return item
+            }
+            return commitSnapshot(enriched)
+        } catch {
+            guard !Task.isCancelled else { return false }
+            errorMessage = (error as? TiingoError ?? .networkError).userMessage
+            return false
+        }
+    }
+
+    func applyTiingoTicks(_ ticks: [TiingoClient.StreamTick], at date: Date = Date()) {
+        guard marketDataSource == .tiingo, !ticks.isEmpty else { return }
+        updateTiingoSession(at: date)
+        let session = tiingoMarketState
+        let indices = Dictionary(stocks.indices.map { (stocks[$0].symbol, $0) }, uniquingKeysWith: { first, _ in first })
+        let watched = Set(watchlist)
+        var updated = stocks
+        var matched = false
+        for tick in ticks where tick.price.isFinite && tick.price > 0 {
+            let symbol = tick.symbol.uppercased()
+            if isLoading, watched.contains(symbol) {
+                ticksDuringSnapshot[symbol] = tick
+            }
+            if let index = indices[symbol] {
+                updated[index] = quote(updated[index], applying: tick, session: session)
+                matched = true
+            }
+        }
+        guard matched else { return }
+        stocks = updated
+        normalizeDisplayIndex()
+        lastUpdated = date
+        errorMessage = nil
+        checkPriceAlerts()
+    }
+
+    private func quote(_ stock: StockItem, applying tick: TiingoClient.StreamTick, session: String) -> StockItem {
+        var prices = stock.intradayPrices
+        if prices.last != tick.price { prices.append(tick.price) }
+        var updated = StockItem(
+            symbol: stock.symbol, name: stock.name, price: tick.price, previousClose: stock.previousClose,
+            exchangeTimezoneName: stock.exchangeTimezoneName, currency: stock.currency,
+            intradayPrices: Array(prices.suffix(120)),
+            dayHigh: max(stock.dayHigh ?? tick.price, tick.price),
+            dayLow: min(stock.dayLow ?? tick.price, tick.price),
+            fiftyTwoWeekHigh: stock.fiftyTwoWeekHigh, fiftyTwoWeekLow: stock.fiftyTwoWeekLow
+        )
+        TiingoClient.applySession(session, to: &updated)
+        return updated
+    }
+
+    private func providerSettingsDidChange(debounce: Bool = false) {
+        inFlightFetch?.cancel()
+        inFlightFetch = nil
+        fetchGeneration += 1
+        isLoading = false
+        consecutiveFailures = 0
+        errorMessage = nil
+        refreshTimer?.invalidate()
+        providerRefreshTask?.cancel()
+        if debounce {
+            tiingo.disconnectStream()
+            streamErrorMessage = nil
+        } else {
+            syncTiingoStream()
+        }
+        syncTiingoSessionTimer()
+        guard isScheduling else { return }
+        providerRefreshTask = Task { @MainActor [weak self] in
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(500)) }
+                catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            if debounce { syncTiingoStream() }
+            await fetchAllQuotes()
+        }
+    }
+
+    private func syncTiingoStream() {
+        streamErrorMessage = nil
+        tiingo.disconnectStream()
+        guard isScheduling, marketDataSource == .tiingo, tiingoStreamingEnabled,
+              !trimmedTiingoKey.isEmpty, !watchlist.isEmpty else { return }
+        tiingo.connectStream(apiKey: trimmedTiingoKey, symbols: watchlist, onStateChange: { [weak self] state in
+            self?.streamState = state
+            if state == .connected { self?.streamErrorMessage = nil }
+        }, onTicks: { [weak self] ticks in
+            self?.applyTiingoTicks(ticks)
+        }, onError: { [weak self] message in
+            self?.streamErrorMessage = message
+        })
+    }
+
+    private func syncTiingoSessionTimer() {
+        sessionTimer?.invalidate()
+        sessionTimer = nil
+        guard marketDataSource == .tiingo else { return }
+        updateTiingoSession()
+        guard isScheduling else { return }
+        // Align the timer to minute boundaries, even when REST is on an idle cadence.
+        let now = Date().timeIntervalSinceReferenceDate
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateTiingoSession() }
+        }
+        timer.fireDate = Date(timeIntervalSinceReferenceDate: (floor(now / 60) + 1) * 60)
+        RunLoop.main.add(timer, forMode: .common)
+        sessionTimer = timer
+    }
+
+    private func updateTiingoSession(at date: Date = Date()) {
+        guard marketDataSource == .tiingo else { return }
+        let state = TiingoClient.usMarketState(at: date)
+        guard state != tiingoMarketState else { return }
+        tiingoMarketState = state
+        stocks = stocks.map { stock in
+            var item = stock
+            TiingoClient.applySession(state, to: &item)
+            return item
+        }
+        normalizeDisplayIndex()
+        rescheduleRefreshIfRunning()
     }
 
     /// Merge freshly-fetched quotes with the previous snapshot, preserving
@@ -487,6 +750,14 @@ final class StockService {
 
     /// Validate a ticker by attempting to fetch its quote. Returns nil on success, or an error message.
     func validateSymbol(_ symbol: String) async -> String? {
+        if marketDataSource == .tiingo {
+            do {
+                let matches = try await tiingo.fetchSnapshots(symbols: [symbol], apiKey: trimmedTiingoKey, enrich: false)
+                return matches.isEmpty ? "\(symbol) is not a valid Tiingo ticker symbol" : nil
+            } catch {
+                return (error as? TiingoError ?? .networkError).userMessage
+            }
+        }
         do {
             try await api.ensureAuth()
         } catch {
@@ -737,7 +1008,16 @@ final class StockService {
     func searchSymbols(_ query: String) async -> [SymbolSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return [] }
-        return await api.searchRaw(trimmed).map {
+        let source = marketDataSource
+        let key = trimmedTiingoKey
+        let results: [(symbol: String, name: String, exchange: String)]
+        switch source {
+        case .yahoo: results = await api.searchRaw(trimmed)
+        case .tiingo: results = (try? await tiingo.search(trimmed, apiKey: key)) ?? []
+        }
+        guard !Task.isCancelled, source == marketDataSource,
+              source != .tiingo || key == trimmedTiingoKey else { return [] }
+        return results.map {
             SymbolSearchResult(symbol: $0.symbol, name: $0.name, exchange: $0.exchange)
         }
     }
@@ -748,6 +1028,8 @@ final class StockService {
         isScheduling = true
         observeWake()
         restartRotationTimer()
+        syncTiingoStream()
+        syncTiingoSessionTimer()
 
         // The initial fetch arms the refresh timer for whatever it observes.
         Task { @MainActor in
@@ -757,6 +1039,11 @@ final class StockService {
 
     func stopTimers() {
         isScheduling = false
+        providerRefreshTask?.cancel()
+        providerRefreshTask = nil
+        tiingo.disconnectStream()
+        sessionTimer?.invalidate()
+        sessionTimer = nil
         refreshTimer?.invalidate()
         rotationTimer?.invalidate()
         refreshTimer = nil
@@ -778,7 +1065,12 @@ final class StockService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                await self?.fetchAllQuotes()
+                guard let self, self.isScheduling else { return }
+                if self.marketDataSource == .tiingo {
+                    self.syncTiingoSessionTimer()
+                    self.syncTiingoStream()
+                }
+                await self.fetchAllQuotes()
             }
         }
     }
@@ -788,7 +1080,8 @@ final class StockService {
     /// `marketState` is always re-read and a reopening is always noticed. The
     /// user's interval always wins when it is slower than the idle cadence.
     var refreshCadence: TimeInterval {
-        anyMarketActive ? refreshInterval : max(refreshInterval, Self.idleRefreshInterval)
+        if marketDataSource == .tiingo, streamState == .connected { return max(refreshInterval, 300) }
+        return anyMarketActive ? refreshInterval : max(refreshInterval, Self.idleRefreshInterval)
     }
 
     /// How long until the next refresh. Failures pull the next attempt in to a
@@ -801,7 +1094,11 @@ final class StockService {
     }
 
     var nextRefreshDelay: TimeInterval {
-        Self.refreshDelay(cadence: refreshCadence, consecutiveFailures: consecutiveFailures)
+        if marketDataSource == .tiingo {
+            let rateLimitDelay = tiingo.restRetryAt?.timeIntervalSinceNow ?? 0
+            return max(refreshCadence, rateLimitDelay)
+        }
+        return Self.refreshDelay(cadence: refreshCadence, consecutiveFailures: consecutiveFailures)
     }
 
     private func rescheduleRefreshIfRunning() {

@@ -9,8 +9,10 @@ struct MenuBarLabel: View {
         if let stock = service.currentDisplayStock {
             if service.compactMenuBar {
                 compactImage(stock)
+                    .accessibilityLabel(accessibilityTitle(stock))
             } else {
                 normalText(stock)
+                    .accessibilityLabel(accessibilityTitle(stock))
             }
         } else {
             Text("⏳")
@@ -27,7 +29,7 @@ struct MenuBarLabel: View {
     }
 
     private func renderCompactImage(_ stock: StockItem) -> NSImage {
-        let quote = stock.displayQuote(includeExtendedHours: service.extendedHoursEnabled)
+        let quote = stock.displayQuote(includeExtendedHours: service.effectiveExtendedHoursEnabled)
         let arrow = quote.isPositive ? "▲" : "▼"
         let arrowColor: NSColor = quote.isPositive ? .systemGreen : .systemRed
         let textColor = NSColor.labelColor
@@ -104,7 +106,7 @@ struct MenuBarLabel: View {
     }
 
     private func renderNormalImage(_ stock: StockItem) -> NSImage {
-        let quote = stock.displayQuote(includeExtendedHours: service.extendedHoursEnabled)
+        let quote = stock.displayQuote(includeExtendedHours: service.effectiveExtendedHoursEnabled)
         let arrow = quote.isPositive ? "▲" : "▼"
         let arrowColor: NSColor = quote.isPositive ? .systemGreen : .systemRed
         let textColor = NSColor.labelColor
@@ -155,6 +157,12 @@ struct MenuBarLabel: View {
 
         image.isTemplate = false
         return image
+    }
+
+    private func accessibilityTitle(_ stock: StockItem) -> String {
+        let quote = stock.displayQuote(includeExtendedHours: service.effectiveExtendedHoursEnabled)
+        let price = "\(stock.currencySymbol)\(String(format: "%.2f", quote.price))"
+        return "\(service.displayName(for: stock.symbol)), \(price)"
     }
 
     // The menu bar's appearance follows the wallpaper, not the system Light/Dark
