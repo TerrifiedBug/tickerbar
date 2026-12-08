@@ -783,4 +783,240 @@ final class StockServiceTests: XCTestCase {
         XCTAssertFalse(alert.repeating)
         XCTAssertEqual(alert.targetPrice, 100)
     }
+
+    // MARK: - Tiingo market data source
+
+    func testTiingoSettingsPersistAndTokenStaysOutOfBackup() throws {
+        let original = StockService(defaults: defaults)
+        XCTAssertEqual(original.marketDataSource, .yahoo)
+        XCTAssertEqual(original.tiingoAPIKey, "")
+        XCTAssertTrue(original.tiingoStreamingEnabled)
+        XCTAssertFalse(original.effectiveExtendedHoursEnabled)
+        XCTAssertEqual(original.streamState, .disconnected)
+
+        original.marketDataSource = .tiingo
+        original.tiingoAPIKey = "secret-fixture-token"
+        original.tiingoStreamingEnabled = false
+
+        let restored = StockService(defaults: defaults)
+        XCTAssertEqual(defaults.string(forKey: "marketDataSource"), "tiingo")
+        XCTAssertEqual(restored.marketDataSource, .tiingo)
+        XCTAssertEqual(restored.tiingoAPIKey, "secret-fixture-token")
+        XCTAssertFalse(restored.tiingoStreamingEnabled)
+        XCTAssertTrue(restored.effectiveExtendedHoursEnabled)
+        let backup = String(decoding: try restored.exportBackupData(), as: UTF8.self)
+        XCTAssertFalse(backup.contains("secret-fixture-token"))
+        XCTAssertFalse(backup.contains("tiingoAPIKey"))
+
+        restored.marketDataSource = .yahoo
+        XCTAssertFalse(restored.effectiveExtendedHoursEnabled)
+        XCTAssertEqual(restored.tiingoAPIKey, "secret-fixture-token")
+    }
+
+    func testTiingoMissingTokenReturnsClearErrorWithoutFetching() async {
+        let tiingo = TiingoClient(transport: { _ in
+            XCTFail("An absent token should prevent HTTP requests")
+            throw URLError(.badServerResponse)
+        })
+        let service = StockService(defaults: defaults, tiingo: tiingo)
+        service.marketDataSource = .tiingo
+        service.tiingoAPIKey = " \n "
+        let success = await service.fetchAllQuotes()
+        let validation = await service.validateSymbol("AAPL")
+        let search = await service.searchSymbols("Apple")
+        XCTAssertFalse(success)
+        XCTAssertEqual(service.errorMessage, "Add your free Tiingo API token in Settings")
+        XCTAssertEqual(validation, service.errorMessage)
+        XCTAssertTrue(search.isEmpty)
+        XCTAssertNil(service.lastUpdated)
+        XCTAssertFalse(service.isLoading)
+    }
+
+    func testSelectedTiingoRoutesQuotesSearchValidationAndFX() async throws {
+        var endpoints: [String] = []
+        let tiingo = TiingoClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.host, "api.tiingo.com")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Token fixture")
+            endpoints.append(url.path)
+            let json: String
+            switch url.path {
+            case "/tiingo/equity/intraday":
+                json = #"[{"ticker":"AAPL","tngoLast":120,"prevClose":100}]"#
+            case "/tiingo/daily/AAPL": json = #"{"name":"Apple Inc."}"#
+            case "/tiingo/equity/intraday/AAPL/prices": json = #"[{"close":115},{"close":120}]"#
+            case "/tiingo/fx/top": json = #"[{"ticker":"usdgbp","midPrice":0.8}]"#
+            case "/tiingo/utilities/search": json = #"[{"ticker":"AAPL","name":"Apple Inc.","assetType":"Stock"}]"#
+            default: throw URLError(.unsupportedURL)
+            }
+            return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let service = StockService(defaults: defaults, tiingo: tiingo)
+        service.marketDataSource = .tiingo
+        service.tiingoAPIKey = " fixture "
+        service.watchlist = ["AAPL"]
+        service.baseCurrency = "GBP"
+        service.addLot(symbol: "AAPL", kind: .purchase, shares: 2, costBasis: 100)
+
+        let success = await service.fetchAllQuotes()
+        XCTAssertTrue(success)
+        XCTAssertEqual(service.stocks.first?.name, "Apple Inc.")
+        XCTAssertEqual(service.stocks.first?.intradayPrices, [115, 120])
+        XCTAssertEqual(service.totalPortfolioValue, 192, accuracy: 0.0001)
+
+        let found = await service.searchSymbols("Apple")
+        let valid = await service.validateSymbol("AAPL")
+        let invalid = await service.validateSymbol("BAD")
+        XCTAssertEqual(found.map(\.symbol), ["AAPL"])
+        XCTAssertNil(valid)
+        XCTAssertEqual(invalid, "BAD is not a valid Tiingo ticker symbol")
+        XCTAssertEqual(endpoints, [
+            "/tiingo/equity/intraday", "/tiingo/daily/AAPL", "/tiingo/equity/intraday/AAPL/prices",
+            "/tiingo/fx/top", "/tiingo/utilities/search", "/tiingo/equity/intraday", "/tiingo/equity/intraday"
+        ])
+        service.marketDataSource = .yahoo
+        XCTAssertTrue(service.stocks.isEmpty)
+        XCTAssertTrue(service.exchangeRates.isEmpty)
+        XCTAssertNil(service.lastUpdated)
+    }
+
+    func testTiingoAuthorizationFailureKeepsOnlyLastTiingoSnapshot() async {
+        @MainActor final class ResponseState {
+            var status = 200
+        }
+        let state = ResponseState()
+        let tiingo = TiingoClient(transport: { request in
+            let url = request.url!
+            let json = url.path == "/tiingo/equity/intraday"
+                ? #"[{"ticker":"AAPL","tngoLast":120}]"# : "{}"
+            return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: state.status, httpVersion: nil, headerFields: nil)!)
+        })
+        let service = StockService(defaults: defaults, tiingo: tiingo)
+        service.stocks = [stock("AAPL", price: 1)]
+        service.marketDataSource = .tiingo
+        XCTAssertTrue(service.stocks.isEmpty)
+        service.tiingoAPIKey = "fixture"
+        service.watchlist = ["AAPL"]
+        let first = await service.fetchAllQuotes()
+        XCTAssertTrue(first)
+        let last = service.lastUpdated
+        state.status = 403
+        let second = await service.fetchAllQuotes()
+        XCTAssertFalse(second)
+        XCTAssertEqual(service.stocks.first?.price, 120)
+        XCTAssertEqual(service.lastUpdated, last)
+        XCTAssertEqual(service.errorMessage, TiingoError.unauthorized.userMessage)
+    }
+
+    func testSwitchingAwayCancelsInflightTiingoResults() async {
+        var pending: CheckedContinuation<Void, Never>?
+        let tiingo = TiingoClient(transport: { request in
+            await withCheckedContinuation { pending = $0 }
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"[{"ticker":"AAPL","tngoLast":120}]"#.utf8), response)
+        })
+        let service = StockService(defaults: defaults, tiingo: tiingo)
+        service.marketDataSource = .tiingo
+        service.tiingoAPIKey = "fixture"
+        let fetch = Task { await service.fetchAllQuotes() }
+        while pending == nil { await Task.yield() }
+        service.marketDataSource = .yahoo
+        pending?.resume()
+        let completed = await fetch.value
+        XCTAssertFalse(completed)
+        XCTAssertTrue(service.stocks.isEmpty)
+        XCTAssertNil(service.lastUpdated)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertFalse(service.isLoading)
+    }
+
+    func testTiingoOvernightKeepsRotationActiveAndConnectedStreamSlowsREST() {
+        let service = StockService(defaults: defaults)
+        service.marketDataSource = .tiingo
+        var closed = stock("A", price: 1)
+        closed.marketState = "CLOSED"
+        var overnight = stock("B", price: 2)
+        overnight.marketState = "POSTPOST"
+        service.stocks = [closed, overnight]
+        service.refreshInterval = 120
+        XCTAssertFalse(service.anyRegularMarketOpen)
+        XCTAssertTrue(service.anyMarketActive)
+        XCTAssertNil(service.extendedSessionTitle)
+        XCTAssertEqual(service.refreshCadence, 120)
+        service.advanceDisplay()
+        XCTAssertEqual(service.currentDisplayStock?.symbol, "B")
+
+        service.streamState = .connected
+        XCTAssertEqual(service.refreshCadence, 300)
+        service.refreshInterval = 900
+        XCTAssertEqual(service.refreshCadence, 900)
+        service.streamState = .disconnected
+        service.stocks = [closed]
+        service.refreshInterval = 30
+        XCTAssertEqual(service.refreshCadence, StockService.idleRefreshInterval)
+    }
+
+    func testTiingoTicksUpdateAlertsRangeAndCappedSparkline() throws {
+        let service = StockService(defaults: defaults)
+        service.marketDataSource = .tiingo
+        service.stocks = [
+            StockItem(symbol: "AAPL", name: "Apple Inc.", price: 100, previousClose: 100,
+                      currency: "USD", intradayPrices: Array(repeating: 100, count: 120),
+                      dayHigh: 105, dayLow: 95),
+            stock("MSFT", price: 90)
+        ]
+        service.priceAlerts = [PriceAlert(symbol: "AAPL", targetPrice: 115, isAbove: true)]
+        service.errorMessage = "transient"
+        let at = date(tz: "America/New_York", year: 2026, month: 12, day: 7, hour: 3)
+        service.applyTiingoTicks([
+            .init(symbol: "aapl", price: 120, timestamp: nil),
+            .init(symbol: "AAPL", price: 120, timestamp: nil),
+            .init(symbol: "MSFT", price: .infinity, timestamp: nil),
+            .init(symbol: "UNKNOWN", price: 99, timestamp: nil)
+        ], at: at)
+        let apple = try XCTUnwrap(service.stocks.first)
+        XCTAssertEqual(apple.price, 120)
+        XCTAssertEqual(apple.previousClose, 100)
+        XCTAssertEqual(apple.name, "Apple Inc.")
+        XCTAssertEqual(apple.dayHigh, 120)
+        XCTAssertEqual(apple.dayLow, 95)
+        XCTAssertEqual(apple.extendedMarketPrice, 120)
+        XCTAssertEqual(apple.extendedMarketChangePercent, 20)
+        XCTAssertEqual(apple.displayQuote(includeExtendedHours: service.effectiveExtendedHoursEnabled).session, .overnight)
+        XCTAssertEqual(apple.intradayPrices.count, 120)
+        XCTAssertEqual(Array(apple.intradayPrices.suffix(2)), [100, 120])
+        XCTAssertEqual(service.stocks.last?.price, 90)
+        XCTAssertEqual(service.lastUpdated, at)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(service.priceAlerts.first?.armed, true)
+    }
+
+    func testTiingoTickSessionTransitionsClearOldFields() throws {
+        let service = StockService(defaults: defaults)
+        service.marketDataSource = .tiingo
+        service.stocks = [stock("AAPL", price: 100)]
+        let cases: [(Int, StockItem.DisplayQuote.Session, String?)] = [
+            (4, .preMarket, "Pre-Market"), (10, .regular, nil),
+            (16, .postMarket, "After-Hours"), (20, .overnight, nil)
+        ]
+        for (hour, expected, title) in cases {
+            let at = date(tz: "America/New_York", year: 2026, month: 12, day: 7, hour: hour)
+            service.applyTiingoTicks([.init(symbol: "AAPL", price: 90, timestamp: nil)], at: at)
+            let apple = try XCTUnwrap(service.stocks.first)
+            XCTAssertEqual(apple.displayQuote(includeExtendedHours: true).session, expected)
+            XCTAssertEqual(apple.preMarketPrice, expected == .preMarket ? 90 : nil)
+            XCTAssertEqual(apple.postMarketPrice, expected == .postMarket ? 90 : nil)
+            XCTAssertEqual(apple.dayLow, 90)
+            XCTAssertEqual(service.extendedSessionTitle, title)
+        }
+    }
+
+    func testYahooIgnoresTiingoTicks() {
+        let service = StockService(defaults: defaults)
+        service.stocks = [stock("AAPL", price: 100)]
+        service.applyTiingoTicks([.init(symbol: "AAPL", price: 105, timestamp: nil)])
+        XCTAssertEqual(service.stocks.first?.price, 100)
+        XCTAssertNil(service.lastUpdated)
+    }
+
 }

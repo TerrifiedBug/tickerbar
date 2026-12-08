@@ -14,6 +14,22 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Data source")
+                Spacer()
+                Picker("", selection: $service.marketDataSource) {
+                    ForEach(MarketDataSource.allCases, id: \.self) { source in
+                        Text(source.displayName).tag(source)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 120)
+            }
+
+            if service.marketDataSource == .tiingo {
+                tiingoSettings
+            }
+
             // Refresh interval
             HStack {
                 Text("Refresh interval")
@@ -21,6 +37,7 @@ struct SettingsView: View {
                 Picker("", selection: $service.refreshInterval) {
                     Text("30s").tag(30.0)
                     Text("1 min").tag(60.0)
+                    Text("2 min").tag(120.0)
                     Text("5 min").tag(300.0)
                     Text("15 min").tag(900.0)
                 }
@@ -70,11 +87,15 @@ struct SettingsView: View {
             // Show percent change in menu bar
             Toggle("Show % change in menu bar", isOn: $service.showPercentChange)
 
-            Toggle("Show extended-hours prices", isOn: $service.extendedHoursEnabled)
-                .help("Use pre-market, after-hours, and overnight quotes when Yahoo provides them")
-                .onChange(of: service.extendedHoursEnabled) {
-                    Task { await service.fetchAllQuotes() }
-                }
+            Toggle("Show extended-hours prices", isOn: Binding(
+                get: { service.effectiveExtendedHoursEnabled },
+                set: { service.extendedHoursEnabled = $0 }
+            ))
+            .disabled(service.marketDataSource == .tiingo)
+            .help("Use extended-hours quotes when available")
+            .onChange(of: service.extendedHoursEnabled) {
+                Task { await service.fetchAllQuotes() }
+            }
 
             // Menu bar text size (normal mode)
             HStack {
@@ -154,6 +175,38 @@ struct SettingsView: View {
             }
         }
         .padding(12)
+    }
+
+    private var tiingoSettings: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SecureField("Tiingo API Token", text: $service.tiingoAPIKey)
+                    .textFieldStyle(.roundedBorder)
+                Link("Get free key", destination: URL(string: "https://www.tiingo.com/account/api/token")!)
+            }
+            Toggle("Live WebSocket stream", isOn: $service.tiingoStreamingEnabled)
+
+            let status: (String, Color) = switch service.streamState {
+            case .connected: ("Live", .green)
+            case .connecting: ("Connecting…", .orange)
+            case .disconnected: ("REST polling", .gray)
+            }
+            Label {
+                Text(status.0)
+            } icon: {
+                Circle().fill(status.1).frame(width: 6, height: 6)
+            }
+            .font(.caption)
+
+            Text("Free Starter: US stocks, 50 REST req/hr")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if let error = service.streamErrorMessage {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
     }
 
     private func exportPortfolio() {
